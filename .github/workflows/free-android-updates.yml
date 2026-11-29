@@ -76,8 +76,13 @@ jobs:
           git clone --quiet --depth 1 --branch 3.47.5 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           [[ "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" == 6a19cca56475dbfba1478ee68d7bd0c2ef891da1 ]]
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-          (set +o pipefail; yes | sdkmanager --licenses >/dev/null)
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f -print -quit)
+          fi
+          [[ -x "$sdkmanager" ]]
+          (set +o pipefail; yes | "$sdkmanager" --licenses >/dev/null)
+          "$sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
 
       - name: Build and verify the signed APK
         if: steps.source.outputs.build == 'true'
