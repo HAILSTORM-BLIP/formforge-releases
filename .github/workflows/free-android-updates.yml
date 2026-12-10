@@ -109,7 +109,7 @@ jobs:
             echo 'Dependency resolution failed in the private source checkout.' >&2
             exit 1
           fi
-          if ! flutter build apk --release --no-pub --build-number "$BUILD_NUMBER" \
+          if ! flutter build apk --release --flavor production --no-pub --build-number "$BUILD_NUMBER" \
             --dart-define="SUPABASE_URL=$SUPABASE_URL" \
             --dart-define="SUPABASE_PUBLISHABLE_KEY=$SUPABASE_PUBLISHABLE_KEY" \
             --dart-define="GOOGLE_WEB_CLIENT_ID=$GOOGLE_WEB_CLIENT_ID" >"$log" 2>&1; then
@@ -119,12 +119,15 @@ jobs:
             grep -q 'Error:.*' "$log" && echo 'The toolchain reported an error.'
             exit 1
           fi
-          apk="build/app/outputs/flutter-apk/app-release.apk"
+          apk="build/app/outputs/flutter-apk/app-production-release.apk"
           signer=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk")
           [[ "$signer" == *ad69937f5d98e9030944cd71cb7e37b382153648d748bb288a51901e9734be01* ]]
           package=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")
           [[ "$package" == *"name='com.example.fitness_app' versionCode='$BUILD_NUMBER'"* ]]
           [[ "$package" != *application-debuggable* ]]
+          version=$(sed -n "s/^package: .*versionName='\([^']*\)'.*//p" <<< "$package")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
           cp "$apk" "$RUNNER_TEMP/FORMFORGE.apk"
           cp LICENSE "$RUNNER_TEMP/FORMFORGE-LICENSE.txt"
           echo "Signed and verified build $BUILD_NUMBER."
@@ -138,7 +141,7 @@ jobs:
           notes=$(printf 'FormForge Android development build for authorized testers.\n\n<!-- formforge-source:%s -->' "$SOURCE_FINGERPRINT")
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft \
-              --title "FormForge Android development build $BUILD_NUMBER" --notes "$notes"
+              --title "FormForge $APP_VERSION for Android (build $BUILD_NUMBER)" --notes "$notes"
           fi
           gh release upload "$tag" "$RUNNER_TEMP/FORMFORGE.apk" "$RUNNER_TEMP/FORMFORGE-LICENSE.txt" \
             --repo "$GITHUB_REPOSITORY" --clobber
