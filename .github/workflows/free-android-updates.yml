@@ -125,8 +125,9 @@ jobs:
           package=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")
           [[ "$package" == *"name='com.example.fitness_app' versionCode='$BUILD_NUMBER'"* ]]
           [[ "$package" != *application-debuggable* ]]
-          version=$(sed -n "s/^package: .*versionName='\([^']*\)'.*//p" <<< "$package")
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version_pattern="versionName='([0-9]+[.][0-9]+[.][0-9]+)'"
+          [[ "$package" =~ $version_pattern ]]
+          version=${BASH_REMATCH[1]}
           echo "APP_VERSION=$version" >> "$GITHUB_ENV"
           cp "$apk" "$RUNNER_TEMP/FORMFORGE.apk"
           cp LICENSE "$RUNNER_TEMP/FORMFORGE-LICENSE.txt"
