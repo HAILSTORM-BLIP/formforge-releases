@@ -141,29 +141,58 @@ def publish(work, state):
     tag = f"formforge-dev-{p['version']}"
     manifest_file = apk.with_name("FORMFORGE-update.json")
     manifest_file.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
-    notes = apk.with_name("FORMFORGE-release-notes.txt")
-    notes.write_text("Verified private OG update\n" + MARKER + json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
+    releases = "repos/" + SOURCE_REPO + "/releases"
     api("repos/" + SOURCE_REPO + "/git/refs", {"ref": "refs/tags/" + tag, "sha": p["revision"]})
-    run(["gh", "release", "create", tag, "--repo", SOURCE_REPO, "--verify-tag", "--draft",
-         "--title", f"FORMFORGE {manifest['version_name']} ({p['version']})", "--notes-file", str(notes)])
-    run(["gh", "release", "upload", tag, str(apk), str(manifest_file), str(license_file), "--repo", SOURCE_REPO])
-    uploaded = api("repos/" + SOURCE_REPO + "/releases/tags/" + tag)
-    for name in ("FORMFORGE.apk", "FORMFORGE-update.json", "FORMFORGE-LICENSE.txt"):
-        if not any(a.get("name") == name and a.get("state") == "uploaded"
-                   and a.get("size", 0) > 0 for a in uploaded.get("assets", [])):
-            raise RuntimeError("Private draft is incomplete")
-    # Verify the uploaded bytes before changing the private latest-release feed.
-    with tempfile.TemporaryDirectory(prefix="formforge-verify-") as temporary:
-        run(["gh", "release", "download", tag, "--repo", SOURCE_REPO, "--pattern", "FORMFORGE.apk", "--dir", temporary])
-        downloaded = Path(temporary) / "FORMFORGE.apk"
-        if downloaded.stat().st_size != manifest["apk_bytes"] or digest_file(downloaded) != manifest["apk_sha256"]:
-            raise RuntimeError("Uploaded APK verification failed; leave draft unpublished")
-        run(["gh", "release", "download", tag, "--repo", SOURCE_REPO, "--pattern", "FORMFORGE-update.json", "--dir", temporary])
-        if (Path(temporary) / "FORMFORGE-update.json").read_bytes() != manifest_file.read_bytes():
-            raise RuntimeError("Uploaded manifest verification failed; leave draft unpublished")
+    draft = api(releases, {
+        "tag_name": tag, "target_commitish": p["revision"], "draft": True,
+        "name": f"FORMFORGE {manifest['version_name']} ({p['version']})",
+        "body": "Verified private OG update\n" + MARKER + json.dumps(manifest, sort_keys=True) + "\n",
+    })
+    release_id = draft["id"]
+    if type(release_id) is not int or release_id <= 0:
+        raise RuntimeError("Invalid draft ID")
+    path = f"{releases}/{release_id}"
+
+    def check_identity(entry):
+        if entry["id"] != release_id or entry["draft"] is not True or entry["tag_name"] != tag:
+            raise RuntimeError("Private draft identity mismatch")
+
+    check_identity(draft)
+    files = (apk, manifest_file, license_file)
+    expected = {f.name: (f.stat().st_size, digest_file(f)) for f in files}
+    if expected[apk.name] != (manifest["apk_bytes"], manifest["apk_sha256"]):
+        raise RuntimeError("APK changed after manifest creation")
+    run(["gh", "release", "upload", tag, *map(str, files), "--repo", SOURCE_REPO])
+
+    def inventory():
+        entry = api(path)
+        check_identity(entry)
+        assets = entry["assets"]
+        if len(assets) != len(expected) or {a["name"] for a in assets} != set(expected):
+            raise RuntimeError("Unexpected private draft assets")
+        result = {}
+        for asset in assets:
+            name, aid = asset["name"], asset["id"]
+            if (type(aid) is not int or aid <= 0 or asset["state"] != "uploaded"
+                    or asset["size"] <= 0 or asset["size"] != expected[name][0]):
+                raise RuntimeError("Invalid private draft asset")
+            result[name] = aid
+        return result
+
+    ids = inventory()
+    for name, aid in ids.items():
+        data = run(["gh", "api", f"{releases}/assets/{aid}", "-H", "Accept: application/octet-stream"])
+        if (len(data), hashlib.sha256(data).hexdigest()) != expected[name]:
+            raise RuntimeError("Private draft bytes differ")
+        del data
     private_target()
     assert_approved(p["revision"])
-    run(["gh", "release", "edit", tag, "--repo", SOURCE_REPO, "--draft=false", "--latest"])
+    if inventory() != ids:
+        raise RuntimeError("Draft changed during verification")
+    published = json.loads(run(["gh", "api", path, "--method", "PATCH", "--input", "-"],
+                               data=json.dumps({"draft": False, "make_latest": "true"}).encode()))
+    if published["id"] != release_id or published["draft"] is not False or published["tag_name"] != tag:
+        raise RuntimeError("Check publication state manually")
     print("Verified APK made available in the private release channel")
 
 
@@ -181,4 +210,4 @@ if __name__ == "__main__":
     except Exception:
         # GitHub output and subprocess failures can contain authenticated URLs.
         # Preserve state/drafts and fail without printing them or retrying.
-        sys.exit("Private release stopped. Last working release retained. Review the failed stage; do not reuse its version.")
+        sys.exit("Private release stopped. Preserve releases, drafts and reservations; verify publication state before retrying. Do not reuse its version.")

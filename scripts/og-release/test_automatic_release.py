@@ -158,7 +158,34 @@ class PolicyTests(unittest.TestCase):
     def test_verified_upload_precedes_private_feed_switch(self):
         self._publication(corrupt=False)
 
-    def _publication(self, corrupt):
+    def test_draft_tag_404_does_not_prevent_id_based_verification(self):
+        self._publication()
+
+    def test_draft_identity_is_checked_at_creation_and_before_publication(self):
+        for fault in ("invalid_id", "wrong_created_tag", "created_not_draft", "wrong_read_id",
+                      "wrong_read_tag", "read_not_draft"):
+            with self.subTest(fault=fault):
+                self._publication(fault=fault)
+
+    def test_uploaded_asset_inventory_requires_exact_identity_size_and_state(self):
+        for fault in ("missing_asset", "extra_asset", "duplicate_name", "invalid_asset_id",
+                      "wrong_size", "zero_size", "not_uploaded"):
+            with self.subTest(fault=fault):
+                self._publication(fault=fault)
+
+    def test_every_uploaded_asset_is_hashed_and_length_checked(self):
+        for name in ("FORMFORGE.apk", "FORMFORGE-update.json", "FORMFORGE-LICENSE.txt"):
+            for kind in ("corrupt", "truncated"):
+                with self.subTest(asset=name, kind=kind):
+                    self._publication(fault=(kind, name))
+
+    def test_replaced_asset_after_verification_cannot_advance_feed(self):
+        self._publication(fault="asset_replaced")
+
+    def test_ambiguous_publication_result_is_not_automatically_retried(self):
+        self._publication(fault="publication_identity")
+
+    def _publication(self, corrupt=False, fault=None):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             apk = root / "FORMFORGE.apk"
@@ -167,32 +194,105 @@ class PolicyTests(unittest.TestCase):
             state = root / "plan.json"
             state.write_text(json.dumps({"revision": REVISION, "version": 10044, "input_sha256": policy.input_digest(TREE)}))
             events = []
+            release_path = "repos/" + policy.SOURCE_REPO + "/releases"
+            draft_path = release_path + "/701"
+            names = ("FORMFORGE.apk", "FORMFORGE-update.json", "FORMFORGE-LICENSE.txt")
+            asset_names = {901 + i: name for i, name in enumerate(names)}
+            inventory_reads = 0
+            published = False
+            created = False
+
+            def identity():
+                return {"id": 701, "tag_name": "formforge-dev-10044", "draft": True}
+
             def api(path, body=None):
-                if path.endswith("formforge-dev-10044"):
-                    return {"assets": [{"name": n, "state": "uploaded", "size": (root / n).stat().st_size}
-                                       for n in ("FORMFORGE.apk", "FORMFORGE-update.json", "FORMFORGE-LICENSE.txt")]}
-                return {}
+                nonlocal inventory_reads, created
+                if path.endswith("/git/refs"):
+                    self.assertEqual(body["sha"], REVISION)
+                    self.assertEqual(body["ref"], "refs/tags/formforge-dev-10044")
+                    return {}
+                if path == release_path:
+                    self.assertFalse(created)
+                    self.assertIs(body["draft"], True)
+                    self.assertEqual(body["target_commitish"], REVISION)
+                    self.assertEqual(body["tag_name"], "formforge-dev-10044")
+                    created = True
+                    events.append("create")
+                    draft = identity()
+                    if fault == "invalid_id": draft["id"] = True
+                    if fault == "wrong_created_tag": draft["tag_name"] = "other"
+                    if fault == "created_not_draft": draft["draft"] = False
+                    return draft
+                if "/releases/tags/" in path:
+                    # Models GitHub's published-tag endpoint, not draft lookup.
+                    if not published:
+                        raise RuntimeError("Synthetic HTTP 404: unpublished tag")
+                    return {**identity(), "draft": False}
+                self.assertEqual(path, draft_path, "Drafts must be inspected by creation ID")
+                inventory_reads += 1
+                events.append("inventory")
+                draft = identity()
+                if fault == "wrong_read_id": draft["id"] = 702
+                if fault == "wrong_read_tag": draft["tag_name"] = "other"
+                if fault == "read_not_draft": draft["draft"] = False
+                assets = [{"id": aid, "name": name, "state": "uploaded", "size": (root / name).stat().st_size}
+                          for aid, name in asset_names.items()]
+                if fault == "missing_asset": assets.pop()
+                if fault == "extra_asset": assets.append({"id": 904, "name": "extra", "state": "uploaded", "size": 1})
+                if fault == "duplicate_name": assets[1]["name"] = assets[0]["name"]
+                if fault == "invalid_asset_id": assets[0]["id"] = -1
+                if fault == "wrong_size": assets[0]["size"] += 1
+                if fault == "zero_size": assets[0]["size"] = 0
+                if fault == "not_uploaded": assets[0]["state"] = "starter"
+                if fault == "asset_replaced" and inventory_reads > 1: assets[0]["id"] = 999
+                return {**draft, "assets": assets}
+
             def run(args, **kwargs):
-                events.append(args[:3])
-                if args[:3] == ["gh", "release", "download"]:
-                    name = args[args.index("--pattern") + 1]
-                    downloaded = Path(args[args.index("--dir") + 1]) / name
-                    downloaded.write_bytes(b"corrupt" if corrupt else (root / name).read_bytes())
-                return b""
+                nonlocal published
+                if args[:3] == ["gh", "release", "upload"]:
+                    self.assertTrue(created)
+                    self.assertNotIn("--clobber", args)
+                    events.append("upload")
+                    return b""
+                self.assertEqual(args[:2], ["gh", "api"])
+                path = args[2]
+                if "/releases/assets/" in path:
+                    self.assertIn("Accept: application/octet-stream", args)
+                    aid = int(path.rsplit("/", 1)[1])
+                    self.assertIn(aid, asset_names)
+                    name = asset_names[aid]
+                    events.append(name)
+                    data = (root / name).read_bytes()
+                    if corrupt or fault == ("corrupt", name):
+                        return bytes([data[0] ^ 1]) + data[1:]
+                    if fault == ("truncated", name): return data[:-1]
+                    return data
+                self.assertEqual(path, draft_path)
+                self.assertEqual(args[args.index("--method") + 1], "PATCH")
+                self.assertEqual(json.loads(kwargs["data"]), {"draft": False, "make_latest": "true"})
+                self.assertFalse(published, "No automatic publication retry")
+                published = True
+                events.append("publish")
+                return json.dumps({**identity(), "draft": False,
+                                   "id": 702 if fault == "publication_identity" else 701}).encode()
+
             with patch.dict(os.environ, RUNNER_TEMP=folder, APP_VERSION="2.0.3"), \
-                    patch.object(publisher, "private_target"), patch.object(publisher, "assert_approved"), \
+                    patch.object(publisher, "private_target") as private, \
+                    patch.object(publisher, "assert_approved") as approved, \
                     patch.object(publisher, "git", return_value=TREE), \
                     patch.object(publisher, "version_identifiers", return_value=["refs/tags/formforge-reserved-10044"]), \
                     patch.object(publisher, "pages", return_value=[]), \
                     patch.object(publisher, "api", side_effect=api), patch.object(publisher, "run", side_effect=run):
-                if corrupt:
+                if corrupt or fault:
                     with self.assertRaises(RuntimeError):
                         publisher.publish(root, state)
-                    self.assertNotIn(["gh", "release", "edit"], events)
+                    self.assertEqual(events.count("publish"), 1 if fault == "publication_identity" else 0)
+                    self.assertTrue(state.exists(), "Retain failure state/reservation evidence")
                 else:
                     publisher.publish(root, state)
-                    self.assertEqual(events[-1], ["gh", "release", "edit"])
-                    self.assertGreater(events.index(["gh", "release", "edit"]), events.index(["gh", "release", "download"]))
+                    self.assertEqual(events, ["create", "upload", "inventory", *names, "inventory", "publish"])
+                    self.assertEqual(private.call_count, 2)
+                    self.assertEqual(approved.call_count, 2)
 
 
 if __name__ == "__main__":

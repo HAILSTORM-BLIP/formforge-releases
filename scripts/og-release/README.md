@@ -2,8 +2,9 @@
 
 Prepared from accepted application engineering commit
 `718df04de50e7230dbdd55016cc8b6d1c0d910ac` on `feature/m03-og-first`.
-Portable policy/publisher sources are copied byte-for-byte from that source.
-The focused test only changes its workflow lookup to the real deployment path.
+Portable policy/publisher sources were initially copied byte-for-byte from that
+source, with the test workflow lookup adapted to the real deployment path.
+The M03.8A correction and extended regression evidence are recorded below.
 The original publisher main is `2d34a27e23542500334a89816d020a3a9e8587fb`;
 its workflow blob is `4c32ad8df65fad34969cd6a79a8e4f0887bfefe7`.
 This PR does not merge application PR #13 or enable automatic releases.
@@ -168,3 +169,31 @@ Remaining M03 acceptance includes Jishan's installation, nutrition goal saves
 and physical two-account isolation. PR #12 remains draft, Core20 is deferred,
 and the application UI remains frozen. No signing, APK build, release, broker
 deployment, main merge, version allocation or data clearing was executed here.
+
+## M03.8A independent-review correction
+
+The owner-supplied `M038-publisher-9dba7f8.patch` has SHA-256
+`845f57fdd63d0e9ceace716afa5925cbc22120e2ebad9922dc4b3caac777ebdc`.
+It applies cleanly to publisher HEAD `9dba7f8e56e51894398ba0556d948d850c519197`
+and addresses HAILSTORM-BLIP's review of that exact commit. This records the
+supplied-file checksum and review provenance, not a cryptographic author signature.
+
+Draft creation now captures the release ID. Verification checks that same draft
+ID/tag/state, the exact three asset names, uploaded states and sizes, then
+downloads each exact asset ID and checks its full size and SHA-256. The inventory
+is rechecked for replacement after private-target/source approval checks, and
+only that same release ID can be published. No published-tag lookup is used to
+verify an unpublished draft. Version allocation and duplicate policy are unchanged.
+
+The supplied correction is preserved; an additional stop-message correction
+avoids claiming the feed is unchanged when the final publication response is
+ambiguous. Such a result requires manual inspection by release ID, with no
+automatic retry, deletion or version reuse. Failures before publication leave
+the draft unpublished and retain prior releases and reservation evidence.
+
+Twenty focused mocked publisher tests pass, including a tag route returning
+404 until publication, draft/asset identity and size rejection, same-size byte
+corruption and truncation for APK/manifest/license, replaced asset IDs and an
+ambiguous final publication response. Python AST and diff checks pass. No real
+API publication, code reservation, APK build or credential operation was run.
+Fresh independent approval is required for this updated PR head before merge.
