@@ -1,12 +1,14 @@
-name: Free FormForge Android updates
+name: Automatic private OG releases
 
 on:
   schedule:
     - cron: '7,22,37,52 * * * *'
+  repository_dispatch:
+    types: [og-main-approved]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: formforge-android-release
@@ -14,21 +16,23 @@ concurrency:
 
 jobs:
   release:
-    if: github.repository == 'HAILSTORM-BLIP/formforge-releases' && github.ref == 'refs/heads/main'
+    if: github.repository == 'HAILSTORM-BLIP/formforge-releases' && github.ref == 'refs/heads/main' && vars.FORMFORGE_AUTOMATIC_RELEASES_ENABLED == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
+    env:
+      FORMFORGE_AUTOMATIC_RELEASES_ENABLED: ${{ vars.FORMFORGE_AUTOMATIC_RELEASES_ENABLED }}
     defaults:
       run:
         shell: bash
-
     steps:
-      - name: Check private main for a new build
+      - name: Verify approved source and reserve private release
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_KEY: ${{ secrets.FORMFORGE_SOURCE_DEPLOY_KEY }}
+          FORMFORGE_PRIVATE_RELEASE_TOKEN: ${{ secrets.FORMFORGE_PRIVATE_RELEASE_TOKEN }}
         run: |
-          : "${SOURCE_KEY:?}"
+          : "${SOURCE_KEY:?}" "${FORMFORGE_PRIVATE_RELEASE_TOKEN:?}"
           umask 077
           key=$(mktemp)
           hosts=$(mktemp)
@@ -38,31 +42,23 @@ jobs:
           export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hosts"
           source='git@github.com:HAILSTORM-BLIP/fitness_app.git'
           if ! ref=$(git ls-remote --exit-code "$source" refs/heads/main 2>/dev/null); then
-            echo 'Could not read the private source branch.' >&2
+            echo 'Private source unavailable.' >&2
             exit 1
           fi
           revision=${ref%%$'\t'*}
           [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
-          fingerprint=$(printf '%s' "$revision" | sha256sum | cut -d' ' -f1)
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          [[ "$latest" =~ ^formforge-dev-([0-9]+)$ ]]
-          latest_code=${BASH_REMATCH[1]}
-          notes=$(gh release view "$latest" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
-          if grep -Fqx "<!-- formforge-source:$fingerprint -->" <<< "$notes"; then
-            echo 'The current source is already published.'
-            exit 0
-          fi
           if ! git init -q "$RUNNER_TEMP/formforge" ||
              ! git -C "$RUNNER_TEMP/formforge" fetch -q --depth 1 "$source" "$revision" >/dev/null 2>&1 ||
              ! git -C "$RUNNER_TEMP/formforge" checkout -q --detach FETCH_HEAD >/dev/null 2>&1; then
-            echo 'Could not check out the selected private source.' >&2
+            echo 'Could not check out private main.' >&2
             exit 1
           fi
-          build_number=$((10000 + GITHUB_RUN_NUMBER))
-          if (( build_number <= latest_code )); then build_number=$((latest_code + 1)); fi
-          echo "BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
-          echo "SOURCE_FINGERPRINT=$fingerprint" >> "$GITHUB_ENV"
-          echo 'build=true' >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/og-release"
+          for name in policy.py publisher.py; do
+            gh api "repos/$GITHUB_REPOSITORY/contents/scripts/og-release/$name?ref=$GITHUB_SHA" --jq '.content' |
+              base64 --decode > "$RUNNER_TEMP/og-release/$name"
+          done
+          python3 "$RUNNER_TEMP/og-release/publisher.py" plan "$RUNNER_TEMP/formforge"
 
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         if: steps.source.outputs.build == 'true'
@@ -87,7 +83,7 @@ jobs:
       - name: Build and verify the signed APK
         if: steps.source.outputs.build == 'true'
         env:
-          FORMFORGE_RELEASE_REPO: ${{ github.repository }}
+          FORMFORGE_RELEASE_REPO: ''
           FORMFORGE_KEYSTORE_BASE64: ${{ secrets.FORMFORGE_KEYSTORE_BASE64 }}
           FORMFORGE_STORE_PASSWORD: ${{ secrets.FORMFORGE_STORE_PASSWORD }}
           FORMFORGE_KEY_ALIAS: ${{ secrets.FORMFORGE_KEY_ALIAS }}
@@ -104,14 +100,26 @@ jobs:
           trap 'rm -f "$FORMFORGE_KEYSTORE_PATH" "$log"' EXIT
           printf '%s' "$FORMFORGE_KEYSTORE_BASE64" | base64 --decode > "$FORMFORGE_KEYSTORE_PATH"
           unset FORMFORGE_KEYSTORE_BASE64
+          [[ "$SUPABASE_URL" == "https://mmjqaylstfbnmijcpfkl.supabase.co" ]]
+          [[ "$SUPABASE_PUBLISHABLE_KEY" =~ ^sb_publishable_[A-Za-z0-9_-]+$ ]]
           cd "$RUNNER_TEMP/formforge"
           if ! flutter pub get --enforce-lockfile >"$log" 2>&1; then
             echo 'Dependency resolution failed in the private source checkout.' >&2
             exit 1
           fi
+          if ! flutter test --no-pub --concurrency=1 test/og_release_configuration_test.dart >"$log" 2>&1; then
+            echo 'Release configuration checks failed.' >&2
+            exit 1
+          fi
           if ! flutter build apk --release --flavor production --no-pub --build-number "$BUILD_NUMBER" \
             --dart-define="SUPABASE_URL=$SUPABASE_URL" \
             --dart-define="SUPABASE_PUBLISHABLE_KEY=$SUPABASE_PUBLISHABLE_KEY" \
+            --dart-define=FORMFORGE_PRIVATE_BETA=true \
+            --dart-define=FORMFORGE_OG_RELEASE=premium \
+            --dart-define=FORMFORGE_PRIVATE_UPDATES_ENABLED=true \
+            --dart-define=FORMFORGE_ISOLATED_TEST=false \
+            --dart-define=FORMFORGE_REHEARSAL_STEP_SYNC=false \
+            --dart-define=FORMFORGE_HEALTH_CONNECT_IMPORT=false \
             --dart-define="GOOGLE_WEB_CLIENT_ID=$GOOGLE_WEB_CLIENT_ID" >"$log" 2>&1; then
             echo 'Building the private Android source failed.' >&2
             grep -q 'Could not resolve' "$log" && echo 'A build dependency could not be resolved.'
@@ -121,7 +129,8 @@ jobs:
           fi
           apk="build/app/outputs/flutter-apk/app-production-release.apk"
           signer=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk")
-          [[ "$signer" == *ad69937f5d98e9030944cd71cb7e37b382153648d748bb288a51901e9734be01* ]]
+          digests=$(printf '%s\n' "$signer" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')
+          [[ "$digests" == 'ad69937f5d98e9030944cd71cb7e37b382153648d748bb288a51901e9734be01' ]]
           package=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")
           [[ "$package" == *"name='com.example.fitness_app' versionCode='$BUILD_NUMBER'"* ]]
           [[ "$package" != *application-debuggable* ]]
@@ -133,17 +142,9 @@ jobs:
           cp LICENSE "$RUNNER_TEMP/FORMFORGE-LICENSE.txt"
           echo "Signed and verified build $BUILD_NUMBER."
 
-      - name: Publish the verified release
+      - name: Verify upload then advance PRIVATE release feed
         if: steps.source.outputs.build == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          FORMFORGE_PRIVATE_RELEASE_TOKEN: ${{ secrets.FORMFORGE_PRIVATE_RELEASE_TOKEN }}
         run: |
-          tag="formforge-dev-$BUILD_NUMBER"
-          notes=$(printf 'FormForge Android development build for authorized testers.\n\n<!-- formforge-source:%s -->' "$SOURCE_FINGERPRINT")
-          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft \
-              --title "FormForge $APP_VERSION for Android (build $BUILD_NUMBER)" --notes "$notes"
-          fi
-          gh release upload "$tag" "$RUNNER_TEMP/FORMFORGE.apk" "$RUNNER_TEMP/FORMFORGE-LICENSE.txt" \
-            --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes "$notes" --draft=false --latest
+          python3 "$RUNNER_TEMP/og-release/publisher.py" publish "$RUNNER_TEMP/formforge"
