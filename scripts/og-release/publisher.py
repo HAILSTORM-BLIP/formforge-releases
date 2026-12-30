@@ -1,8 +1,4 @@
-"""Proposed GitHub runner entry point. Never run plan/publish during setup.
-
-plan reserves a version. publish creates a PRIVATE release. Both require the
-explicit setup-completion switch and a scoped token supplied through Actions.
-"""
+"""Controlled OG private publisher. Run only from the reviewed release job."""
 import hashlib
 import json
 import os
@@ -10,7 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
+from authorization import AMAN, JISHAN, canonical, context, request, require, verify_live, verify_reservation
+from distribution import Release, checksum
 
 from policy import (CERTIFICATE, MARKER, PACKAGE, PUBLIC_HISTORY_REPO, SOURCE_REPO,
                     already_delivered, approved_main, input_digest, next_version)
@@ -48,6 +45,8 @@ def private_target():
     meta = api("repos/" + SOURCE_REPO)
     if meta.get("full_name") != SOURCE_REPO or meta.get("private") is not True:
         raise RuntimeError("Private artifact destination not verified")
+    collaborators = pages(f"repos/{SOURCE_REPO}/collaborators")
+    require(len(collaborators) == 2 and {user["id"] for user in collaborators} == {AMAN, JISHAN})
 
 
 def version_identifiers():
@@ -74,7 +73,7 @@ def assert_approved(revision):
                 if approved_main(pr, subset, revision):
                     permission = api("repos/" + SOURCE_REPO + "/collaborators/" + login + "/permission")
                     if permission.get("permission") in ("admin", "maintain", "write"):
-                        return
+                        return pr
     raise RuntimeError("Current main lacks a merged PR and current-head approval by a trusted reviewer")
 
 
@@ -82,20 +81,51 @@ def git(work, *args):
     return run(["git", *args], cwd=work)
 
 
-def digest_file(path):
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for data in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(data)
-    return h.hexdigest()
+def verify_build(work, p):
+    require(context(os.environ) == p["authority"])
+    require(os.environ["BUILD_NUMBER"] == str(p["version"]))
+    require(git(work, "rev-parse", "HEAD").decode().strip() == p["revision"])
+    require(input_digest(git(work, "ls-tree", "-r", "-z", "--full-tree", "HEAD")) == p["input_sha256"])
+
+
+def reserved_check(p, *, draft=False):
+    private_target()
+    pr = assert_approved(p["revision"])
+    verify_reservation(api, p)
+    code = p["version"]
+    own = f"refs/tags/formforge-reserved-{code}"
+    ids = version_identifiers()
+    # The current draft and matching delivery tag exist only at the final check.
+    ignored = {own}
+    if draft:
+        tag = f"formforge-dev-{code}"
+        delivery = api(f"repos/{SOURCE_REPO}/git/ref/tags/{tag}")
+        require(delivery["object"]["sha"] == p["revision"])
+        ignored.update((tag, "refs/tags/" + tag))
+    require(ids.count(own) == 1 and next_version(n for n in ids if n not in ignored) == code)
+    releases = pages("repos/" + SOURCE_REPO + "/releases")
+    require(not already_delivered(releases, p["revision"], p["input_sha256"]))
+    verify_live(api, os.environ, pr, p)
+
+
+def pre_sign(work, state):
+    p = json.loads(state.read_text())
+    require(p["phase"] == "reserved")
+    verify_build(work, p)
+    git(work, "diff", "--exit-code", "HEAD", "--")
+    reserved_check(p)
+    p["phase"] = "signing"
+    state.write_text(canonical(p), encoding="utf-8")
 
 
 def plan(work, state):
+    authority = context(os.environ)
+    require(not state.exists())
     private_target()
     revision = git(work, "rev-parse", "HEAD").decode().strip()
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise RuntimeError("Invalid source revision")
-    assert_approved(revision)
+    pr = assert_approved(revision)
     digest = input_digest(git(work, "ls-tree", "-r", "-z", "--full-tree", "HEAD"))
     releases = pages("repos/" + SOURCE_REPO + "/releases")
     if already_delivered(releases, revision, digest):
@@ -103,11 +133,21 @@ def plan(work, state):
             out.write("build=false\n")
         print("Application inputs are already delivered; no APK build")
         return
+    # An ambiguous previous upload requires reconciliation, never auto-retry.
+    require(not any(r.get("draft") and r.get("tag_name", "").startswith("formforge-dev-")
+                    for r in releases))
     code = next_version(version_identifiers())
+    p = {"revision": revision, "input_sha256": digest, "version": code,
+         "authority": authority, "phase": "reserved"}
+    verify_live(api, os.environ, pr, p)
     # This tag is permanent, including after a failed build.
-    api("repos/" + SOURCE_REPO + "/git/refs", {
-        "ref": f"refs/tags/formforge-reserved-{code}", "sha": revision})
-    state.write_text(json.dumps({"revision": revision, "input_sha256": digest, "version": code}), encoding="utf-8")
+    # One create-only POST. On 409/422 or lost response stop without advancing
+    # the code. A competing run cannot adopt this run's local receipt.
+    name = f"refs/tags/formforge-reserved-{code}"
+    created = api("repos/" + SOURCE_REPO + "/git/refs", {"ref": name, "sha": revision})
+    require(created["ref"] == name and created["object"]["sha"] == revision)
+    with state.open("x", encoding="utf-8") as receipt:
+        receipt.write(canonical(p))
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
         out.write(f"BUILD_NUMBER={code}\n")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
@@ -116,18 +156,10 @@ def plan(work, state):
 
 
 def publish(work, state):
-    private_target()
     p = json.loads(state.read_text())
-    assert_approved(p["revision"])
-    if input_digest(git(work, "ls-tree", "-r", "-z", "--full-tree", "HEAD")) != p["input_sha256"]:
-        raise RuntimeError("Build source drift")
-    # Reject code overtaking or a duplicate source from another publisher.
-    own = f"refs/tags/formforge-reserved-{p['version']}"
-    ids = version_identifiers()
-    if own not in ids or next_version([n for n in ids if n != own]) != p["version"]:
-        raise RuntimeError("Version reservation changed or was overtaken")
-    if already_delivered(pages("repos/" + SOURCE_REPO + "/releases"), p["revision"], p["input_sha256"]):
-        raise RuntimeError("Source already delivered")
+    require(p["phase"] == "signing")
+    verify_build(work, p)
+    reserved_check(p)
     apk = Path(os.environ["RUNNER_TEMP"]) / "FORMFORGE.apk"
     license_file = Path(os.environ["RUNNER_TEMP"]) / "FORMFORGE-LICENSE.txt"
     manifest = {
@@ -135,18 +167,33 @@ def publish(work, state):
         "input_sha256": p["input_sha256"], "version_code": p["version"],
         "version_name": os.environ["APP_VERSION"], "package": PACKAGE,
         "profile": "premium", "advanced_capabilities": False,
-        "certificate_sha256": CERTIFICATE, "apk_sha256": digest_file(apk),
+        "certificate_sha256": CERTIFICATE, "apk_sha256": checksum(apk),
         "apk_bytes": apk.stat().st_size,
     }
+    require(manifest["apk_sha256"] == apk.with_name("verified.sha256").read_text().strip())
+    grant = request(p["revision"], p["input_sha256"], p["version"], p["authority"]["publisher"])
+    candidate = Release(
+        version_name=manifest["version_name"], version_code=p["version"],
+        source_commit=p["revision"], apk_sha256=manifest["apk_sha256"],
+        apk_bytes=manifest["apk_bytes"], min_android_api=int(os.environ["OG_MIN_API"]),
+        update_contract=grant["build"]["update_contract"],
+        release_notes=f"FORMFORGE {manifest['version_name']} ({p['version']})",
+        build_sha256=hashlib.sha256(canonical(grant).encode()).hexdigest(),
+    )
+    record = apk.with_name("FORMFORGE-candidate.json")
+    record.write_text(canonical(candidate.metadata()), encoding="utf-8")
+    p.update(phase="publishing", metadata_sha256=candidate.digest())
+    state.write_text(canonical(p), encoding="utf-8")
     tag = f"formforge-dev-{p['version']}"
     manifest_file = apk.with_name("FORMFORGE-update.json")
     manifest_file.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
     releases = "repos/" + SOURCE_REPO + "/releases"
     api("repos/" + SOURCE_REPO + "/git/refs", {"ref": "refs/tags/" + tag, "sha": p["revision"]})
+    release_body = "Verified private OG update\n" + MARKER + json.dumps(manifest, sort_keys=True) + "\n"
     draft = api(releases, {
         "tag_name": tag, "target_commitish": p["revision"], "draft": True,
         "name": f"FORMFORGE {manifest['version_name']} ({p['version']})",
-        "body": "Verified private OG update\n" + MARKER + json.dumps(manifest, sort_keys=True) + "\n",
+        "body": release_body,
     })
     release_id = draft["id"]
     if type(release_id) is not int or release_id <= 0:
@@ -154,12 +201,16 @@ def publish(work, state):
     path = f"{releases}/{release_id}"
 
     def check_identity(entry):
-        if entry["id"] != release_id or entry["draft"] is not True or entry["tag_name"] != tag:
+        if (entry["id"] != release_id or entry["draft"] is not True or entry["tag_name"] != tag
+                or entry["body"].replace("\r\n", "\n").strip() != release_body.strip()
+                or entry["prerelease"] is not False):
             raise RuntimeError("Private draft identity mismatch")
 
     check_identity(draft)
-    files = (apk, manifest_file, license_file)
-    expected = {f.name: (f.stat().st_size, digest_file(f)) for f in files}
+    files = (apk, manifest_file, license_file, record)
+    expected = {f.name: (f.stat().st_size, checksum(f)) for f in files}
+    require(expected[record.name][1] == p["metadata_sha256"])
+    require(json.loads(manifest_file.read_text()) == manifest)
     if expected[apk.name] != (manifest["apk_bytes"], manifest["apk_sha256"]):
         raise RuntimeError("APK changed after manifest creation")
     run(["gh", "release", "upload", tag, *map(str, files), "--repo", SOURCE_REPO])
@@ -185,28 +236,24 @@ def publish(work, state):
         if (len(data), hashlib.sha256(data).hexdigest()) != expected[name]:
             raise RuntimeError("Private draft bytes differ")
         del data
-    private_target()
-    assert_approved(p["revision"])
+    reserved_check(p, draft=True)
     if inventory() != ids:
         raise RuntimeError("Draft changed during verification")
     published = json.loads(run(["gh", "api", path, "--method", "PATCH", "--input", "-"],
                                data=json.dumps({"draft": False, "make_latest": "true"}).encode()))
     if published["id"] != release_id or published["draft"] is not False or published["tag_name"] != tag:
         raise RuntimeError("Check publication state manually")
+    p.update(phase="published", release_id=release_id)
+    state.write_text(canonical(p), encoding="utf-8")
     print("Verified APK made available in the private release channel")
 
 
 if __name__ == "__main__":
     try:
-        if os.environ.get("FORMFORGE_AUTOMATIC_RELEASES_ENABLED") != "true":
-            raise RuntimeError("Setup gate is closed; signing and publication are unauthorized")
-        if os.environ.get("GITHUB_REPOSITORY") != PUBLIC_HISTORY_REPO or os.environ.get("GITHUB_REF") != "refs/heads/main":
-            raise RuntimeError("Wrong publisher identity")
+        context(os.environ)
         command, directory = sys.argv[1:]
-        if command not in ("plan", "publish"):
-            raise RuntimeError("Unknown operation")
         state = Path(os.environ["RUNNER_TEMP"]) / "formforge-private-plan.json"
-        (plan if command == "plan" else publish)(Path(directory), state)
+        {"plan": plan, "pre-sign": pre_sign, "publish": publish}[command](Path(directory), state)
     except Exception:
         # GitHub output and subprocess failures can contain authenticated URLs.
         # Preserve state/drafts and fail without printing them or retrying.
