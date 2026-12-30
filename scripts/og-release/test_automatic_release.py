@@ -6,9 +6,15 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from contextlib import redirect_stdout
+import io
 
 HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("policy", HERE / "policy.py")
+sys.path.insert(0, str(HERE))
+POLICY = HERE / "policy.py"
+if not POLICY.exists():  # Staged payload in private source repo.
+    POLICY = HERE.parent / "automatic-og-release" / "policy.py"
+spec = importlib.util.spec_from_file_location("policy", POLICY)
 policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)
 sys.modules["policy"] = policy
@@ -130,7 +136,7 @@ class PolicyTests(unittest.TestCase):
     def test_duplicate_plan_never_reserves_version(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder)
-            with patch.dict(os.environ, GITHUB_OUTPUT=str(target / "output")), \
+            with patch.object(publisher, "context", return_value={}), patch.dict(os.environ, GITHUB_OUTPUT=str(target / "output")), \
                     patch.object(publisher, "private_target"), patch.object(publisher, "assert_approved"), \
                     patch.object(publisher, "git", side_effect=[REVISION.encode(), TREE]), \
                     patch.object(publisher, "pages", return_value=[release()]), \
@@ -140,8 +146,11 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual((target / "output").read_text(), "build=false\n")
 
     def test_workflow_setup_gate_and_private_policy(self):
-        text = (HERE.parents[1] / ".github/workflows/free-android-updates.yml").read_text()
-        self.assertIn("vars.FORMFORGE_AUTOMATIC_RELEASES_ENABLED == 'true'", text)
+        workflow = HERE / "free-android-updates.yml"
+        if not workflow.exists():
+            workflow = HERE.parents[1] / ".github/workflows/free-android-updates.yml"
+        text = workflow.read_text()
+        self.assertIn("vars.FORMFORGE_CONTROLLED_RELEASES_ENABLED == 'true'", text)
         self.assertIn("cancel-in-progress: false", text)
         self.assertIn("group: formforge-android-release", text)
         self.assertIn("contents: read", text)
@@ -163,7 +172,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_draft_identity_is_checked_at_creation_and_before_publication(self):
         for fault in ("invalid_id", "wrong_created_tag", "created_not_draft", "wrong_read_id",
-                      "wrong_read_tag", "read_not_draft"):
+                      "wrong_read_tag", "read_not_draft", "body_changed"):
             with self.subTest(fault=fault):
                 self._publication(fault=fault)
 
@@ -174,7 +183,7 @@ class PolicyTests(unittest.TestCase):
                 self._publication(fault=fault)
 
     def test_every_uploaded_asset_is_hashed_and_length_checked(self):
-        for name in ("FORMFORGE.apk", "FORMFORGE-update.json", "FORMFORGE-LICENSE.txt"):
+        for name in ("FORMFORGE.apk", "FORMFORGE-update.json", "FORMFORGE-LICENSE.txt", "FORMFORGE-candidate.json"):
             for kind in ("corrupt", "truncated"):
                 with self.subTest(asset=name, kind=kind):
                     self._publication(fault=(kind, name))
@@ -192,21 +201,24 @@ class PolicyTests(unittest.TestCase):
             apk.write_bytes(b"synthetic upload fixture")
             (root / "FORMFORGE-LICENSE.txt").write_text("fixture")
             state = root / "plan.json"
-            state.write_text(json.dumps({"revision": REVISION, "version": 10044, "input_sha256": policy.input_digest(TREE)}))
+            (root / "verified.sha256").write_text(publisher.checksum(apk))
+            state.write_text(json.dumps({"phase": "signing", "authority": {"publisher": HEAD}, "revision": REVISION, "version": 10044, "input_sha256": policy.input_digest(TREE)}))
             events = []
             release_path = "repos/" + policy.SOURCE_REPO + "/releases"
             draft_path = release_path + "/701"
-            names = ("FORMFORGE.apk", "FORMFORGE-update.json", "FORMFORGE-LICENSE.txt")
+            names = ("FORMFORGE.apk", "FORMFORGE-update.json", "FORMFORGE-LICENSE.txt", "FORMFORGE-candidate.json")
             asset_names = {901 + i: name for i, name in enumerate(names)}
             inventory_reads = 0
             published = False
             created = False
 
+            release_body = ""
+
             def identity():
-                return {"id": 701, "tag_name": "formforge-dev-10044", "draft": True}
+                return {"body": release_body, "prerelease": False, "id": 701, "tag_name": "formforge-dev-10044", "draft": True}
 
             def api(path, body=None):
-                nonlocal inventory_reads, created
+                nonlocal inventory_reads, created, release_body
                 if path.endswith("/git/refs"):
                     self.assertEqual(body["sha"], REVISION)
                     self.assertEqual(body["ref"], "refs/tags/formforge-dev-10044")
@@ -216,6 +228,7 @@ class PolicyTests(unittest.TestCase):
                     self.assertIs(body["draft"], True)
                     self.assertEqual(body["target_commitish"], REVISION)
                     self.assertEqual(body["tag_name"], "formforge-dev-10044")
+                    release_body = body["body"]
                     created = True
                     events.append("create")
                     draft = identity()
@@ -228,6 +241,8 @@ class PolicyTests(unittest.TestCase):
                     if not published:
                         raise RuntimeError("Synthetic HTTP 404: unpublished tag")
                     return {**identity(), "draft": False}
+                if path.endswith("/git/ref/tags/formforge-dev-10044"):
+                    return {"object": {"sha": REVISION}}
                 self.assertEqual(path, draft_path, "Drafts must be inspected by creation ID")
                 inventory_reads += 1
                 events.append("inventory")
@@ -235,6 +250,7 @@ class PolicyTests(unittest.TestCase):
                 if fault == "wrong_read_id": draft["id"] = 702
                 if fault == "wrong_read_tag": draft["tag_name"] = "other"
                 if fault == "read_not_draft": draft["draft"] = False
+                if fault == "body_changed": draft["body"] = "different"
                 assets = [{"id": aid, "name": name, "state": "uploaded", "size": (root / name).stat().st_size}
                           for aid, name in asset_names.items()]
                 if fault == "missing_asset": assets.pop()
@@ -276,8 +292,9 @@ class PolicyTests(unittest.TestCase):
                 return json.dumps({**identity(), "draft": False,
                                    "id": 702 if fault == "publication_identity" else 701}).encode()
 
-            with patch.dict(os.environ, RUNNER_TEMP=folder, APP_VERSION="2.0.3"), \
-                    patch.object(publisher, "private_target") as private, \
+            with patch.dict(os.environ, RUNNER_TEMP=folder, APP_VERSION="2.0.3", OG_MIN_API="24"), \
+                    patch.object(publisher, "verify_build"), patch.object(publisher, "verify_live"), \
+                    patch.object(publisher, "verify_reservation"), patch.object(publisher, "private_target") as private, \
                     patch.object(publisher, "assert_approved") as approved, \
                     patch.object(publisher, "git", return_value=TREE), \
                     patch.object(publisher, "version_identifiers", return_value=["refs/tags/formforge-reserved-10044"]), \
@@ -296,4 +313,8 @@ class PolicyTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    # Keep the existing verifier entry point. Run the release interlock suite
+    # in the same non-signing job, never alongside actual release credentials.
+    from test_control import GateTests, PromotionTests
+    with redirect_stdout(io.StringIO()):
+        unittest.main()
