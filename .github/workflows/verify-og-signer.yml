@@ -1,0 +1,71 @@
+name: Verify original OG signer without signing
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: formforge-android-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: >-
+      github.repository == 'HAILSTORM-BLIP/formforge-releases' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '1' &&
+      (github.actor_id == '337268132' || github.actor_id == '182644042') &&
+      vars.FORMFORGE_AUTOMATIC_RELEASES_ENABLED == 'false' &&
+      vars.FORMFORGE_CONTROLLED_RELEASES_ENABLED == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    environment: og-release
+    steps:
+      - name: Match recovered key to original certificate in memory
+        shell: bash
+        env:
+          STORE: ${{ secrets.OG_GATE_FORMFORGE_KEYSTORE_BASE64 }}
+          ALIAS: ${{ secrets.OG_GATE_FORMFORGE_KEY_ALIAS }}
+          STORE_PASS: ${{ secrets.OG_GATE_FORMFORGE_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.OG_GATE_FORMFORGE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set +x
+          ulimit -c 0
+          umask 077
+          cd "$RUNNER_TEMP"
+          cat > Check.java <<'JAVA'
+          import java.io.ByteArrayInputStream;
+          import java.security.*;
+          import java.security.interfaces.*;
+          import java.util.*;
+          class Check {
+            static String input(String name) throws Exception {
+              String value = System.getenv(name);
+              if (value == null || value.isEmpty()) throw new Exception();
+              return value;
+            }
+            public static void main(String[] args) throws Exception {
+              byte[] raw = Base64.getDecoder().decode(input("STORE").replace("\r","").replace("\n",""));
+              char[] store = input("STORE_PASS").toCharArray(), key = input("KEY_PASS").toCharArray();
+              try {
+                KeyStore ks = KeyStore.getInstance("PKCS12");
+                ks.load(new ByteArrayInputStream(raw),store);
+                String alias = input("ALIAS");
+                if (!ks.isKeyEntry(alias)) throw new Exception();
+                var cert = ks.getCertificate(alias);
+                String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()));
+                if (!digest.equals("ad69937f5d98e9030944cd71cb7e37b382153648d748bb288a51901e9734be01")) throw new Exception();
+                var pub = (RSAPublicKey) cert.getPublicKey();
+                var priv = (RSAPrivateKey) ks.getKey(alias,key);
+                if (pub.getModulus().bitLength()!=3072 || !pub.getModulus().equals(priv.getModulus())) throw new Exception();
+              } finally {
+                Arrays.fill(raw,(byte)0);
+                Arrays.fill(store,'\0');
+                Arrays.fill(key,'\0');
+              }
+            }
+          }
+          JAVA
+          if ! "$JAVA_HOME_17_X64/bin/java" -XX:-CreateCoredumpOnCrash -Xmx96m --source 17 Check.java >/dev/null 2>&1; then
+            echo 'Original signer verification failed.'
+            exit 1
+          fi
+          echo 'PASS. Original OG certificate and matching RSA private key accessible.'
