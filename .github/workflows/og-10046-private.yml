@@ -1,0 +1,251 @@
+name: OG 10046 private acceptance only
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: formforge-android-release
+  cancel-in-progress: false
+
+jobs:
+  private-build:
+    if: >-
+      github.repository == 'HAILSTORM-BLIP/formforge-releases' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '1' &&
+      github.actor_id == '337268132' &&
+      vars.FORMFORGE_AUTOMATIC_RELEASES_ENABLED == 'false' &&
+      vars.FORMFORGE_CONTROLLED_RELEASES_ENABLED == 'false'
+    environment: og-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_NUMBER: '10046'
+      SOURCE_REV: e0d08bfab75fd393880b2ba26096d20d99d5469c
+      SOURCE_TREE: 7c906cc649861944e3792bc8e8338d193fc39a8f
+      GRADLE_OPTS: -Dorg.gradle.daemon=false
+    steps:
+      - name: Fetch only the approved private source and its reviewed guard functions
+        env:
+          SOURCE_KEY: ${{ secrets.FORMFORGE_SOURCE_DEPLOY_KEY }}
+        run: |
+          set +x
+          umask 077
+          eval "$(ssh-agent -s)" >/dev/null
+          trap 'ssh-agent -k >/dev/null' EXIT
+          printf '%s\n' "$SOURCE_KEY" | tr -d '\r' | ssh-add - 2>/dev/null
+          unset SOURCE_KEY
+          hosts="$RUNNER_TEMP/hosts"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+          export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hosts"
+          app="$RUNNER_TEMP/formforge"
+          git init -q "$app"
+          git -C "$app" fetch -q --depth=1 git@github.com:HAILSTORM-BLIP/fitness_app.git refs/heads/main 2>/dev/null
+          [[ "$(git -C "$app" rev-parse FETCH_HEAD)" == "$SOURCE_REV" ]]
+          [[ "$(git -C "$app" rev-parse 'FETCH_HEAD^{tree}')" == "$SOURCE_TREE" ]]
+          git -C "$app" checkout -q --detach FETCH_HEAD
+          cd "$RUNNER_TEMP"
+          cp "$app"/scripts/og-release-control/{publisher,authorization,distribution}.py .
+          cp "$app/scripts/automatic-og-release/policy.py" .
+          cat > once.py <<'PY'
+          import os, sys, json, hashlib
+          from pathlib import Path
+          import publisher as p
+          from authorization import require, canonical, BUILD
+          from distribution import checksum, Release
+          code = 10046
+          root = Path(os.environ['RUNNER_TEMP'])
+          work = root/'formforge'
+          repo = 'repos/' + p.SOURCE_REPO
+          rev = os.environ['SOURCE_REV']
+          tag = 'formforge-dev-10046'
+          own = 'refs/tags/formforge-reserved-10046'
+          delivery = 'refs/tags/' + tag
+          inputs = '461a73fe1dcdba5c3489f5524c1f089b6e83ab4fe18a2fa7730dc0dae072309b'
+
+          def gate(claimed=False, draft_id=None):
+              p.private_target()
+              pr = p.assert_approved(rev)
+              require(pr['number']==18 and pr['head']['sha']=='f19c5de73ade671090d41848dafedc65595bb57e')
+              require(p.api('repos/'+p.PUBLIC_HISTORY_REPO+'/git/ref/heads/main')['object']['sha']==os.environ['GITHUB_SHA'])
+              require(p.git(work,'rev-parse','HEAD').decode().strip()==rev)
+              require(p.input_digest(p.git(work,'ls-tree','-r','-z','--full-tree','HEAD'))==inputs)
+              p.git(work,'diff','--exit-code','HEAD','--')
+              refs = p.version_identifiers()
+              ignored = {own}
+              if claimed:
+                  ignored.add(delivery)
+              if draft_id is not None:
+                  ignored.add(tag)
+              for name in [own,delivery] if claimed else [own]:
+                  obj=p.api(repo+'/git/'+name.replace('refs/', 'ref/',1))['object']
+                  require(obj['type']=='commit' and obj['sha']==rev and refs.count(name)==1)
+              require(p.next_version([n for n in refs if n not in ignored])==code)
+              releases=p.pages(repo+'/releases')
+              require(not p.already_delivered(releases,rev,inputs))
+              require(all(not r['draft'] or r['id']==draft_id for r in releases))
+
+          def upload():
+              gate(True)
+              apk=root/'FORMFORGE.apk'
+              digest=checksum(apk)
+              require(digest==(root/'verified.sha256').read_text().strip())
+              grant=dict(source=rev,inputs=inputs,code=code,build=BUILD,publisher=os.environ['GITHUB_SHA'],
+                         run=os.environ['GITHUB_RUN_ID'],delivery='private-draft-only')
+              candidate=Release(version_name='2.0.3',version_code=code,source_commit=rev,
+                  apk_sha256=digest,apk_bytes=apk.stat().st_size,min_android_api=int(os.environ['OG_MIN_API']),
+                  update_contract='private-broker-v1',release_notes='FORMFORGE private acceptance 10046',
+                  build_sha256=hashlib.sha256(canonical(grant).encode()).hexdigest())
+              candidate.verify(apk)
+              record=root/'FORMFORGE-candidate.json'
+              record.write_text(canonical(candidate.metadata()))
+              manifest=dict(schema=1,channel='private-og',source_commit=rev,input_sha256=inputs,
+                  version_code=code,version_name='2.0.3',package=p.PACKAGE,profile='premium',
+                  advanced_capabilities=False,certificate_sha256=p.CERTIFICATE,apk_sha256=digest,
+                  apk_bytes=apk.stat().st_size)
+              metadata=root/'FORMFORGE-update.json'
+              metadata.write_text(canonical(manifest))
+              files=[apk,root/'FORMFORGE-LICENSE.txt',record,metadata]
+              expected={f.name:(f.stat().st_size,checksum(f)) for f in files}
+              body='Private acceptance, no feed publication. '+canonical(grant)+'\n'+p.MARKER+canonical(manifest)
+              draft=p.api(repo+'/releases',dict(tag_name=tag,target_commitish=rev,draft=True,
+                          name='FORMFORGE 2.0.3 (10046) private acceptance',body=body))
+              rid=draft['id']
+              def check(r):
+                  require(r['draft'] is True and r['tag_name']==tag and r['id']==rid and r['target_commitish']==rev)
+              check(draft)
+              p.run(['gh','release','upload',tag,*map(str,files),'--repo',p.SOURCE_REPO])
+              result=p.api(repo+'/releases/'+str(rid))
+              check(result)
+              require(len(result['assets'])==len(expected) and {a['name'] for a in result['assets']}==set(expected))
+              for a in result['assets']:
+                  data=p.run(['gh','api',repo+'/releases/assets/'+str(a['id']),'-H','Accept: application/octet-stream'])
+                  require((len(data),hashlib.sha256(data).hexdigest())==expected[a['name']])
+                  del data
+              gate(True,rid)
+              print('Verified private draft. No publication.')
+
+          try:
+              mode=sys.argv[1]
+              if mode=='upload':
+                  upload()
+              else:
+                  require(mode in ('check','claim'))
+                  gate()
+                  if mode=='claim':
+                      # Atomic single-use claim against the existing reservation.
+                      ref=p.api(repo+'/git/refs',dict(ref=delivery,sha=rev))
+                      require(ref['ref']==delivery and ref['object']['sha']==rev)
+          except Exception:
+              sys.exit('STOP: private gate or draft verification failed. Preserve reservation. No retry.')
+          PY
+
+      - name: Check recipient scope, private main, approval and reservation
+        env:
+          FORMFORGE_PRIVATE_RELEASE_TOKEN: ${{ secrets.FORMFORGE_PRIVATE_RELEASE_TOKEN }}
+        run: python3 -E -s -B "$RUNNER_TEMP/once.py" check
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Flutter and Android
+        run: |
+          git clone --quiet --depth 1 --branch 3.47.5 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          [[ "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" == 6a19cca56475dbfba1478ee68d7bd0c2ef891da1 ]]
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f -print -quit)
+          fi
+          [[ -x "$sdkmanager" ]]
+          (set +o pipefail; yes | "$sdkmanager" --licenses >/dev/null)
+          "$sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+
+      - name: Prepare locked dependencies and check OG configuration without signing secrets
+        run: |
+          log="$RUNNER_TEMP/og-preflight.log"
+          trap 'rm -f "$log"' EXIT
+          cd "$RUNNER_TEMP/formforge"
+          if ! flutter pub get --enforce-lockfile >"$log" 2>&1; then
+            echo 'Dependency resolution failed in the private source checkout.' >&2
+            exit 1
+          fi
+          if ! flutter test --no-pub --concurrency=1 test/og_release_configuration_test.dart >"$log" 2>&1; then
+            echo 'Release configuration checks failed.' >&2
+            exit 1
+          fi
+
+      - name: Recheck authority and atomically claim this reserved build once
+        env:
+          FORMFORGE_PRIVATE_RELEASE_TOKEN: ${{ secrets.FORMFORGE_PRIVATE_RELEASE_TOKEN }}
+        run: python3 -E -s -B "$RUNNER_TEMP/once.py" claim
+
+      - name: Build and verify the signed APK
+        env:
+          FORMFORGE_RELEASE_REPO: ''
+          FORMFORGE_KEYSTORE_BASE64: ${{ secrets.OG_GATE_FORMFORGE_KEYSTORE_BASE64 }}
+          FORMFORGE_STORE_PASSWORD: ${{ secrets.OG_GATE_FORMFORGE_STORE_PASSWORD }}
+          FORMFORGE_KEY_ALIAS: ${{ secrets.OG_GATE_FORMFORGE_KEY_ALIAS }}
+          FORMFORGE_KEY_PASSWORD: ${{ secrets.OG_GATE_FORMFORGE_KEY_PASSWORD }}
+          SUPABASE_URL: ${{ secrets.OG_GATE_SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.OG_GATE_SUPABASE_PUBLISHABLE_KEY }}
+          GOOGLE_WEB_CLIENT_ID: ${{ secrets.OG_GATE_GOOGLE_WEB_CLIENT_ID }}
+        run: |
+          : "${FORMFORGE_KEYSTORE_BASE64:?}" "${FORMFORGE_STORE_PASSWORD:?}" "${FORMFORGE_KEY_ALIAS:?}"
+          : "${FORMFORGE_KEY_PASSWORD:?}" "${SUPABASE_URL:?}" "${SUPABASE_PUBLISHABLE_KEY:?}"
+          umask 077
+          : "${GOOGLE_WEB_CLIENT_ID:?}"
+          ulimit -c 0
+          [[ "$(stat -f -c %T /dev/shm)" == tmpfs ]]
+          export FORMFORGE_KEYSTORE_PATH="$(mktemp /dev/shm/og.XXXXXXXX.p12)"
+          log="$RUNNER_TEMP/formforge-build.log"
+          trap 'rm -f "$FORMFORGE_KEYSTORE_PATH" "$log"' EXIT
+          printf '%s' "$FORMFORGE_KEYSTORE_BASE64" | base64 --decode > "$FORMFORGE_KEYSTORE_PATH"
+          unset FORMFORGE_KEYSTORE_BASE64
+          [[ "$SUPABASE_URL" == "https://mmjqaylstfbnmijcpfkl.supabase.co" ]]
+          [[ "$SUPABASE_PUBLISHABLE_KEY" =~ ^sb_publishable_[A-Za-z0-9_-]+$ ]]
+          cd "$RUNNER_TEMP/formforge"
+          if ! flutter build apk --release --flavor production --no-pub --build-number "$BUILD_NUMBER" \
+            --dart-define="SUPABASE_URL=$SUPABASE_URL" \
+            --dart-define="SUPABASE_PUBLISHABLE_KEY=$SUPABASE_PUBLISHABLE_KEY" \
+            --dart-define=FORMFORGE_PRIVATE_BETA=true \
+            --dart-define=FORMFORGE_OG_RELEASE=premium \
+            --dart-define=FORMFORGE_PRIVATE_UPDATES_ENABLED=true \
+            --dart-define=FORMFORGE_ISOLATED_TEST=false \
+            --dart-define=FORMFORGE_REHEARSAL_STEP_SYNC=false \
+            --dart-define=FORMFORGE_HEALTH_CONNECT_IMPORT=false \
+            --dart-define="GOOGLE_WEB_CLIENT_ID=$GOOGLE_WEB_CLIENT_ID" >"$log" 2>&1; then
+            echo 'Building the private Android source failed.' >&2
+            grep -q 'Could not resolve' "$log" && echo 'A build dependency could not be resolved.'
+            grep -q 'e:.*\.kt' "$log" && echo 'Kotlin reported a compilation error.'
+            grep -q 'Error:.*' "$log" && echo 'The toolchain reported an error.'
+            exit 1
+          fi
+          apk="build/app/outputs/flutter-apk/app-production-release.apk"
+          signer=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk")
+          digests=$(printf '%s\n' "$signer" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')
+          [[ "$digests" == 'ad69937f5d98e9030944cd71cb7e37b382153648d748bb288a51901e9734be01' ]]
+          package=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")
+          [[ "$package" == *"name='com.example.fitness_app' versionCode='$BUILD_NUMBER'"* ]]
+          [[ "$package" != *application-debuggable* ]]
+          version_pattern="versionName='([0-9]+[.][0-9]+[.][0-9]+)'"
+          [[ "$package" =~ $version_pattern ]]
+          version=${BASH_REMATCH[1]}
+          [[ "$version" == "2.0.3" ]]
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          sdk_pattern="sdkVersion:'([0-9]+)'"
+          [[ "$package" =~ $sdk_pattern ]]
+          echo "OG_MIN_API=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          cp "$apk" "$RUNNER_TEMP/FORMFORGE.apk"
+          sha256sum "$RUNNER_TEMP/FORMFORGE.apk" | cut -d ' ' -f 1 > "$RUNNER_TEMP/verified.sha256"
+          cp LICENSE "$RUNNER_TEMP/FORMFORGE-LICENSE.txt"
+          echo "Signed and verified build $BUILD_NUMBER."
+
+      - name: Upload and read back only a private draft for the two developers
+        env:
+          FORMFORGE_PRIVATE_RELEASE_TOKEN: ${{ secrets.FORMFORGE_PRIVATE_RELEASE_TOKEN }}
+        run: python3 -E -s -B "$RUNNER_TEMP/once.py" upload
