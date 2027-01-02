@@ -1,4 +1,4 @@
-name: OG 10047 private acceptance only
+name: OG 10048 private acceptance only
 on:
   workflow_dispatch:
 permissions: {}
@@ -22,9 +22,9 @@ jobs:
       run:
         shell: bash
     env:
-      BUILD_NUMBER: '10047'
+      BUILD_NUMBER: '10048'
       # SHA-256 of the exact Git tree and both ordered parents of the approved merge.
-      MERGE_PIN: 09c3769172b43b1d4d743b3c1d5f76f199915da34fec7e732bc4f494c7981066
+      MERGE_PIN: 1294b7c36b2f8de942ca032c4e1916a5b9672beabb394f1805134c034819a29f
       GRADLE_OPTS: -Dorg.gradle.daemon=false
     steps:
       - name: Fetch only the approved private source and its reviewed guard functions
@@ -57,20 +57,20 @@ jobs:
           import publisher as p
           from authorization import require, canonical, BUILD
           from distribution import checksum, Release
-          code = 10047
+          code = 10048
           root = Path(os.environ['RUNNER_TEMP'])
           work = root/'formforge'
           repo = 'repos/' + p.SOURCE_REPO
           rev = os.environ['SOURCE_REV']
-          tag = 'formforge-dev-10047'
-          own = 'refs/tags/formforge-reserved-10047'
+          tag = 'formforge-dev-10048'
+          own = 'refs/tags/formforge-reserved-10048'
           delivery = 'refs/tags/' + tag
-          inputs = '223e0f109d0a5d6c6531ff7f6163e36331a9311c446cef3e1219aea5573225c2'
+          inputs = 'd3923aa3bac8e8f6d1f395ffeca8ddea606b42f3010ee4cf890b36b429a7ff67'
 
           def gate(claimed=False, draft_id=None):
               p.private_target()
               pr = p.assert_approved(rev)
-              require(pr['number']==19 and pr['head']['sha']==os.environ['REVIEWED_HEAD'])
+              require(pr['number']==21 and pr['head']['sha']==os.environ['REVIEWED_HEAD'])
               require(p.api('repos/'+p.PUBLIC_HISTORY_REPO+'/git/ref/heads/main')['object']['sha']==os.environ['GITHUB_SHA'])
               require(p.git(work,'rev-parse','HEAD').decode().strip()==rev)
               require(p.input_digest(p.git(work,'ls-tree','-r','-z','--full-tree','HEAD'))==inputs)
@@ -105,7 +105,7 @@ jobs:
                          run=os.environ['GITHUB_RUN_ID'],delivery='private-draft-only')
               candidate=Release(version_name='2.0.3',version_code=code,source_commit=rev,
                   apk_sha256=digest,apk_bytes=apk.stat().st_size,min_android_api=int(os.environ['OG_MIN_API']),
-                  update_contract='private-broker-v1',release_notes='FORMFORGE private acceptance 10047',
+                  update_contract='private-broker-v1',release_notes='FORMFORGE private acceptance 10048',
                   build_sha256=hashlib.sha256(canonical(grant).encode()).hexdigest())
               candidate.verify(apk)
               record=root/'FORMFORGE-candidate.json'
@@ -120,7 +120,7 @@ jobs:
               expected={f.name:(f.stat().st_size,checksum(f)) for f in files}
               body='Private acceptance, no feed publication. '+canonical(grant)+'\n'+p.MARKER+canonical(manifest)
               draft=p.api(repo+'/releases',dict(tag_name=tag,target_commitish=rev,draft=True,
-                          name='FORMFORGE 2.0.3 (10047) private acceptance',body=body))
+                          name='FORMFORGE 2.0.3 (10048) private acceptance',body=body))
               rid=draft['id']
               def check(r):
                   require(r['draft'] is True and r['tag_name']==tag and r['id']==rid and r['target_commitish']==rev)
